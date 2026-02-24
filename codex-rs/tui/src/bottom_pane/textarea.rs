@@ -70,6 +70,8 @@ pub(crate) struct TextArea {
     vim_enabled: bool,
     vim_mode: VimMode,
     vim_operator: Option<VimOperator>,
+    vim_pending_find: Option<VimPendingFind>,
+    vim_last_find: Option<VimFindCommand>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +98,20 @@ enum VimOperator {
     Yank,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VimFindCommand {
+    ch: char,
+    forward: bool,
+    till: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VimPendingFind {
+    forward: bool,
+    till: bool,
+    operator: Option<VimOperator>,
+}
+
 impl TextArea {
     pub fn new() -> Self {
         Self {
@@ -109,6 +125,8 @@ impl TextArea {
             vim_enabled: false,
             vim_mode: VimMode::Insert,
             vim_operator: None,
+            vim_pending_find: None,
+            vim_last_find: None,
         }
     }
 
@@ -166,6 +184,8 @@ impl TextArea {
     pub(crate) fn set_vim_enabled(&mut self, enabled: bool) {
         self.vim_enabled = enabled;
         self.vim_operator = None;
+        self.vim_pending_find = None;
+        self.vim_last_find = None;
         self.vim_mode = if enabled {
             VimMode::Normal
         } else {
@@ -605,6 +625,7 @@ impl TextArea {
         if matches!(event.code, KeyCode::Esc) {
             self.vim_mode = VimMode::Normal;
             self.vim_operator = None;
+            self.vim_pending_find = None;
             self.preferred_col = None;
             return;
         }
@@ -612,6 +633,35 @@ impl TextArea {
     }
 
     fn handle_vim_normal(&mut self, event: KeyEvent) {
+        if let Some(pending_find) = self.vim_pending_find.take() {
+            if let KeyCode::Char(ch) = event.code {
+                let no_ctrl_alt = !event
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                if no_ctrl_alt {
+                    if let Some(target) = self.vim_find_char(
+                        ch,
+                        pending_find.forward,
+                        pending_find.till,
+                        pending_find.operator.is_some(),
+                    ) {
+                        self.vim_last_find = Some(VimFindCommand {
+                            ch,
+                            forward: pending_find.forward,
+                            till: pending_find.till,
+                        });
+                        if let Some(op) = pending_find.operator {
+                            self.apply_vim_operator_with_target(op, target);
+                        } else {
+                            self.set_cursor(target);
+                        }
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
         if let Some(op) = self.vim_operator.take()
             && self.handle_vim_operator(op, event)
         {
@@ -708,6 +758,68 @@ impl TextArea {
                 ..
             } => self.set_cursor(self.end_of_next_word()),
             KeyEvent {
+                code: KeyCode::Char('f'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: true,
+                    till: false,
+                    operator: None,
+                });
+            }
+            KeyEvent {
+                code: KeyCode::Char('F'),
+                modifiers,
+                ..
+            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: false,
+                    till: false,
+                    operator: None,
+                });
+            }
+            KeyEvent {
+                code: KeyCode::Char('t'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: true,
+                    till: true,
+                    operator: None,
+                });
+            }
+            KeyEvent {
+                code: KeyCode::Char('T'),
+                modifiers,
+                ..
+            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: false,
+                    till: true,
+                    operator: None,
+                });
+            }
+            KeyEvent {
+                code: KeyCode::Char(';'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                if let Some(target) = self.vim_repeat_last_find(false, false) {
+                    self.set_cursor(target);
+                }
+            }
+            KeyEvent {
+                code: KeyCode::Char(','),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                if let Some(target) = self.vim_repeat_last_find(true, false) {
+                    self.set_cursor(target);
+                }
+            }
+            KeyEvent {
                 code: KeyCode::Char('0'),
                 modifiers: KeyModifiers::NONE,
                 ..
@@ -763,6 +875,7 @@ impl TextArea {
                 code: KeyCode::Esc, ..
             } => {
                 self.vim_operator = None;
+                self.vim_pending_find = None;
             }
             _ => {}
         }
@@ -784,6 +897,54 @@ impl TextArea {
                 ..
             } if op == VimOperator::Yank => {
                 self.yank_current_line();
+                true
+            }
+            KeyEvent {
+                code: KeyCode::Char('f'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: true,
+                    till: false,
+                    operator: Some(op),
+                });
+                true
+            }
+            KeyEvent {
+                code: KeyCode::Char('F'),
+                modifiers,
+                ..
+            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: false,
+                    till: false,
+                    operator: Some(op),
+                });
+                true
+            }
+            KeyEvent {
+                code: KeyCode::Char('t'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: true,
+                    till: true,
+                    operator: Some(op),
+                });
+                true
+            }
+            KeyEvent {
+                code: KeyCode::Char('T'),
+                modifiers,
+                ..
+            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.vim_pending_find = Some(VimPendingFind {
+                    forward: false,
+                    till: true,
+                    operator: Some(op),
+                });
                 true
             }
             _ => {
@@ -845,35 +1006,44 @@ impl TextArea {
             } if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
                 Some(VimMotion::LineEnd)
             }
+            KeyEvent {
+                code: KeyCode::Char(';'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => Some(VimMotion::FindRepeatForward),
+            KeyEvent {
+                code: KeyCode::Char(','),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => Some(VimMotion::FindRepeatBackward),
             _ => None,
         }
     }
 
     fn apply_vim_operator(&mut self, op: VimOperator, motion: VimMotion) {
-        let Some(range) = self.range_for_motion(motion) else {
+        let Some(target) = self.target_for_motion(motion, true) else {
             return;
         };
-        match op {
-            VimOperator::Delete => self.kill_range(range),
-            VimOperator::Yank => self.yank_range(range),
-        }
+        self.apply_vim_operator_with_target(op, target);
     }
 
-    fn range_for_motion(&mut self, motion: VimMotion) -> Option<Range<usize>> {
+    fn apply_vim_operator_with_target(&mut self, op: VimOperator, target: usize) {
         let start = self.cursor_pos;
-        let target = self.target_for_motion(motion);
         if start == target {
-            return None;
+            return;
         }
         let (range_start, range_end) = if target < start {
             (target, start)
         } else {
             (start, target)
         };
-        Some(range_start..range_end)
+        match op {
+            VimOperator::Delete => self.kill_range(range_start..range_end),
+            VimOperator::Yank => self.yank_range(range_start..range_end),
+        }
     }
 
-    fn target_for_motion(&mut self, motion: VimMotion) -> usize {
+    fn target_for_motion(&mut self, motion: VimMotion, for_operator: bool) -> Option<usize> {
         let original_cursor = self.cursor_pos;
         let original_preferred = self.preferred_col;
         match motion {
@@ -886,11 +1056,25 @@ impl TextArea {
             VimMotion::WordEnd => self.set_cursor(self.end_of_next_word()),
             VimMotion::LineStart => self.set_cursor(self.beginning_of_current_line()),
             VimMotion::LineEnd => self.set_cursor(self.end_of_current_line()),
+            VimMotion::FindRepeatForward => {
+                if let Some(target) = self.vim_repeat_last_find(false, for_operator) {
+                    self.set_cursor(target);
+                } else {
+                    return None;
+                }
+            }
+            VimMotion::FindRepeatBackward => {
+                if let Some(target) = self.vim_repeat_last_find(true, for_operator) {
+                    self.set_cursor(target);
+                } else {
+                    return None;
+                }
+            }
         }
         let target = self.cursor_pos;
         self.cursor_pos = original_cursor;
         self.preferred_col = original_preferred;
-        target
+        Some(target)
     }
 
     // ####### Input Functions #######
@@ -1046,7 +1230,13 @@ impl TextArea {
 
     fn delete_current_line(&mut self) {
         let range = self.current_line_range_with_newline();
+        let cursor_after = if range.start > 0 {
+            self.beginning_of_line(range.start.saturating_sub(1))
+        } else {
+            0
+        };
         self.kill_range(range);
+        self.set_cursor(cursor_after.min(self.text.len()));
     }
 
     fn current_line_range_with_newline(&self) -> Range<usize> {
@@ -1054,6 +1244,56 @@ impl TextArea {
         let eol = self.end_of_current_line();
         let end = if eol < self.text.len() { eol + 1 } else { eol };
         bol..end
+    }
+
+    fn vim_find_char(
+        &self,
+        ch: char,
+        forward: bool,
+        till: bool,
+        for_operator: bool,
+    ) -> Option<usize> {
+        let bol = self.beginning_of_current_line();
+        let eol = self.end_of_current_line();
+        if bol >= eol {
+            return None;
+        }
+
+        let match_pos = if forward {
+            let search_start = self.next_atomic_boundary(self.cursor_pos).min(eol);
+            if search_start >= eol {
+                return None;
+            }
+            self.text[search_start..eol]
+                .char_indices()
+                .find_map(|(idx, c)| (c == ch).then_some(search_start + idx))
+        } else {
+            if self.cursor_pos <= bol {
+                return None;
+            }
+            self.text[bol..self.cursor_pos]
+                .char_indices()
+                .filter_map(|(idx, c)| (c == ch).then_some(bol + idx))
+                .last()
+        }?;
+
+        if till {
+            if forward {
+                Some(self.prev_atomic_boundary(match_pos))
+            } else {
+                Some(self.next_atomic_boundary(match_pos))
+            }
+        } else if for_operator && forward {
+            Some(self.next_atomic_boundary(match_pos))
+        } else {
+            Some(match_pos)
+        }
+    }
+
+    fn vim_repeat_last_find(&self, reverse: bool, for_operator: bool) -> Option<usize> {
+        let find = self.vim_last_find?;
+        let forward = if reverse { !find.forward } else { find.forward };
+        self.vim_find_char(find.ch, forward, find.till, for_operator)
     }
 
     /// Move the cursor left by a single grapheme cluster.
@@ -1761,6 +2001,8 @@ enum VimMotion {
     WordEnd,
     LineStart,
     LineEnd,
+    FindRepeatForward,
+    FindRepeatBackward,
 }
 
 impl WidgetRef for &TextArea {
@@ -2038,6 +2280,86 @@ mod tests {
 
         assert_eq!(t.text(), "world");
         assert_eq!(t.kill_buffer, "hello ");
+    }
+
+    #[test]
+    fn vim_find_and_repeat() {
+        let mut t = ta_with("abc def ghi def");
+        t.set_cursor(0);
+        t.set_vim_enabled(true);
+
+        t.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.cursor(), 4);
+
+        t.input(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE));
+        assert_eq!(t.cursor(), 12);
+
+        t.input(KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE));
+        assert_eq!(t.cursor(), 4);
+    }
+
+    #[test]
+    fn vim_shift_f_and_till_motion() {
+        let mut t = ta_with("abc def ghi def");
+        t.set_vim_enabled(true);
+        t.set_cursor(14);
+
+        t.input(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.cursor(), 12);
+
+        t.input(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.cursor(), 5);
+    }
+
+    #[test]
+    fn vim_df_and_dt_operators() {
+        let mut t = ta_with("abc def ghi");
+        t.set_cursor(0);
+        t.set_vim_enabled(true);
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "ef ghi");
+
+        let mut t = ta_with("abc def ghi");
+        t.set_cursor(0);
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), " def ghi");
+    }
+
+    #[test]
+    fn vim_d_semicolon_repeats_find_for_operator() {
+        let mut t = ta_with("abc def ghi def");
+        t.set_cursor(0);
+        t.set_vim_enabled(true);
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "ef ghi def");
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "ef");
+    }
+
+    #[test]
+    fn vim_dd_cursor_moves_to_previous_line() {
+        let mut t = ta_with("line1\nline2\nline3");
+        t.set_vim_enabled(true);
+        t.set_cursor(8);
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "line1\nline3");
+        assert_eq!(t.cursor(), 0);
     }
 
     #[test]
