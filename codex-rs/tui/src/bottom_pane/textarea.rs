@@ -43,6 +43,15 @@ struct TextElement {
     name: Option<String>,
 }
 
+const UNDO_MAX: usize = 20;
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    text: String,
+    cursor_pos: usize,
+    elements: Vec<TextElement>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TextElementSnapshot {
     pub(crate) id: u64,
@@ -67,11 +76,14 @@ pub(crate) struct TextArea {
     elements: Vec<TextElement>,
     next_element_id: u64,
     kill_buffer: String,
+    kill_buffer_linewise: bool,
     vim_enabled: bool,
     vim_mode: VimMode,
     vim_operator: Option<VimOperator>,
     vim_pending_find: Option<VimPendingFind>,
     vim_last_find: Option<VimFindCommand>,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,11 +134,14 @@ impl TextArea {
             elements: Vec::new(),
             next_element_id: 1,
             kill_buffer: String::new(),
+            kill_buffer_linewise: false,
             vim_enabled: false,
             vim_mode: VimMode::Insert,
             vim_operator: None,
             vim_pending_find: None,
             vim_last_find: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -179,6 +194,10 @@ impl TextArea {
         self.cursor_pos = self.clamp_pos_to_nearest_boundary(self.cursor_pos);
         self.wrap_cache.replace(None);
         self.preferred_col = None;
+        self.kill_buffer.clear();
+        self.kill_buffer_linewise = false;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     pub(crate) fn set_vim_enabled(&mut self, enabled: bool) {
@@ -651,6 +670,9 @@ impl TextArea {
                             till: pending_find.till,
                         });
                         if let Some(op) = pending_find.operator {
+                            if op == VimOperator::Delete {
+                                self.save_undo_snapshot();
+                            }
                             self.apply_vim_operator_with_target(op, target);
                         } else {
                             self.set_cursor(target);
@@ -674,6 +696,7 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE,
                 ..
             } => {
+                self.save_undo_snapshot();
                 self.vim_mode = VimMode::Insert;
             }
             KeyEvent {
@@ -681,6 +704,7 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE,
                 ..
             } => {
+                self.save_undo_snapshot();
                 let next = self.next_atomic_boundary(self.cursor_pos);
                 self.set_cursor(next);
                 self.vim_mode = VimMode::Insert;
@@ -690,6 +714,7 @@ impl TextArea {
                 modifiers,
                 ..
             } if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                self.save_undo_snapshot();
                 self.set_cursor(self.end_of_current_line());
                 self.vim_mode = VimMode::Insert;
             }
@@ -698,6 +723,7 @@ impl TextArea {
                 modifiers,
                 ..
             } if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                self.save_undo_snapshot();
                 self.set_cursor(self.beginning_of_current_line());
                 self.vim_mode = VimMode::Insert;
             }
@@ -706,6 +732,7 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE,
                 ..
             } => {
+                self.save_undo_snapshot();
                 let eol = self.end_of_current_line();
                 let insert_at = if eol < self.text.len() { eol + 1 } else { eol };
                 self.insert_str_at(insert_at, "\n");
@@ -717,6 +744,7 @@ impl TextArea {
                 modifiers,
                 ..
             } if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                self.save_undo_snapshot();
                 let bol = self.beginning_of_current_line();
                 self.insert_str_at(bol, "\n");
                 self.set_cursor(bol);
@@ -836,6 +864,7 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE,
                 ..
             } => {
+                self.save_undo_snapshot();
                 self.delete_forward_kill(1);
             }
             KeyEvent {
@@ -843,6 +872,7 @@ impl TextArea {
                 modifiers,
                 ..
             } if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                self.save_undo_snapshot();
                 self.kill_to_end_of_line();
             }
             KeyEvent {
@@ -856,7 +886,20 @@ impl TextArea {
                 code: KeyCode::Char('p'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.paste_after_cursor(),
+            } => {
+                self.save_undo_snapshot();
+                self.paste_after_cursor();
+            }
+            KeyEvent {
+                code: KeyCode::Char('u'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => self.vim_undo(),
+            KeyEvent {
+                code: KeyCode::Char('r'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => self.vim_redo(),
             KeyEvent {
                 code: KeyCode::Char('d'),
                 modifiers: KeyModifiers::NONE,
@@ -888,6 +931,7 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE,
                 ..
             } if op == VimOperator::Delete => {
+                self.save_undo_snapshot();
                 self.delete_current_line();
                 true
             }
@@ -949,6 +993,9 @@ impl TextArea {
             }
             _ => {
                 if let Some(motion) = self.vim_motion_for_event(event) {
+                    if op == VimOperator::Delete {
+                        self.save_undo_snapshot();
+                    }
                     self.apply_vim_operator(op, motion);
                     return true;
                 }
@@ -1198,6 +1245,7 @@ impl TextArea {
         }
 
         self.kill_buffer = removed;
+        self.kill_buffer_linewise = false;
         self.replace_range_raw(range, "");
     }
 
@@ -1211,21 +1259,50 @@ impl TextArea {
             return;
         }
         self.kill_buffer = removed;
+        self.kill_buffer_linewise = false;
     }
 
     fn paste_after_cursor(&mut self) {
         if self.kill_buffer.is_empty() {
             return;
         }
-        let insert_at = self.next_atomic_boundary(self.cursor_pos);
-        self.set_cursor(insert_at);
         let text = self.kill_buffer.clone();
-        self.insert_str(&text);
+        if self.kill_buffer_linewise {
+            // Linewise paste: insert on a new line below the current line.
+            let eol = self.end_of_current_line();
+            // Strip the trailing newline from the register content (we add
+            // our own structural newline).
+            let content = text.trim_end_matches('\n');
+            if eol >= self.text.len() {
+                // Last line — append a newline then the content.
+                self.insert_str_at(eol, &format!("\n{content}"));
+                self.set_cursor(eol + 1);
+            } else {
+                // There is a newline at eol; insert after it.
+                let insert_at = eol + 1;
+                self.insert_str_at(insert_at, &format!("{content}\n"));
+                self.set_cursor(insert_at);
+            }
+        } else {
+            // Characterwise paste: insert after the current character.
+            // Guard against cursor sitting on a newline (e.g. after d$) —
+            // insert before the newline rather than skipping past it.
+            let insert_at = if self.cursor_pos < self.text.len()
+                && self.text.as_bytes()[self.cursor_pos] == b'\n'
+            {
+                self.cursor_pos
+            } else {
+                self.next_atomic_boundary(self.cursor_pos)
+            };
+            self.set_cursor(insert_at);
+            self.insert_str(&text);
+        }
     }
 
     fn yank_current_line(&mut self) {
         let range = self.current_line_range_with_newline();
         self.yank_range(range);
+        self.kill_buffer_linewise = true;
     }
 
     fn delete_current_line(&mut self) {
@@ -1236,7 +1313,50 @@ impl TextArea {
             0
         };
         self.kill_range(range);
+        self.kill_buffer_linewise = true;
         self.set_cursor(cursor_after.min(self.text.len()));
+    }
+
+    fn save_undo_snapshot(&mut self) {
+        self.undo_stack.push(UndoEntry {
+            text: self.text.clone(),
+            cursor_pos: self.cursor_pos,
+            elements: self.elements.clone(),
+        });
+        if self.undo_stack.len() > UNDO_MAX {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn vim_undo(&mut self) {
+        if let Some(entry) = self.undo_stack.pop() {
+            self.redo_stack.push(UndoEntry {
+                text: self.text.clone(),
+                cursor_pos: self.cursor_pos,
+                elements: self.elements.clone(),
+            });
+            self.text = entry.text;
+            self.cursor_pos = entry.cursor_pos.min(self.text.len());
+            self.elements = entry.elements;
+            self.wrap_cache.replace(None);
+            self.preferred_col = None;
+        }
+    }
+
+    fn vim_redo(&mut self) {
+        if let Some(entry) = self.redo_stack.pop() {
+            self.undo_stack.push(UndoEntry {
+                text: self.text.clone(),
+                cursor_pos: self.cursor_pos,
+                elements: self.elements.clone(),
+            });
+            self.text = entry.text;
+            self.cursor_pos = entry.cursor_pos.min(self.text.len());
+            self.elements = entry.elements;
+            self.wrap_cache.replace(None);
+            self.preferred_col = None;
+        }
     }
 
     fn current_line_range_with_newline(&self) -> Range<usize> {
@@ -3238,5 +3358,204 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vim_d_dollar_then_paste_stays_on_same_line() {
+        // d$ at middle of first line, then p should paste on the same line,
+        // not jump past the newline.
+        let mut t = ta_with("hello world\nsecond");
+        t.set_vim_enabled(true);
+        t.set_cursor(6); // on 'w'
+
+        // d$ — delete from 'w' to end of line
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('$'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello \nsecond");
+        assert_eq!(t.kill_buffer, "world");
+        assert!(!t.kill_buffer_linewise);
+
+        // p — paste after cursor; cursor is now at pos 6 which is '\n'
+        // Should insert before the newline, not after it.
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello world\nsecond");
+    }
+
+    #[test]
+    fn vim_dd_then_paste_inserts_line_below() {
+        let mut t = ta_with("first\nsecond\nthird");
+        t.set_vim_enabled(true);
+        t.set_cursor(6); // on second line
+
+        // dd — delete "second\n"
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "first\nthird");
+        assert!(t.kill_buffer_linewise);
+
+        // Move to first line
+        t.set_cursor(0);
+
+        // p — linewise paste should insert "second" on a new line below "first"
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "first\nsecond\nthird");
+    }
+
+    #[test]
+    fn vim_yy_then_paste_inserts_line_below() {
+        let mut t = ta_with("alpha\nbeta");
+        t.set_vim_enabled(true);
+        t.set_cursor(0);
+
+        // yy — yank "alpha\n"
+        t.input(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(t.kill_buffer_linewise);
+
+        // p — paste below current line
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "alpha\nalpha\nbeta");
+    }
+
+    #[test]
+    fn vim_dd_paste_on_last_line() {
+        let mut t = ta_with("first\nsecond");
+        t.set_vim_enabled(true);
+        t.set_cursor(0);
+
+        // dd — delete "first\n"
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "second");
+        assert!(t.kill_buffer_linewise);
+
+        // p on last line — should append "first" below
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "second\nfirst");
+    }
+
+    #[test]
+    fn vim_characterwise_paste_with_newline_in_buffer() {
+        // Characterwise paste with embedded newline inserts inline.
+        let mut t = ta_with("ab\ncd");
+        t.set_vim_enabled(true);
+
+        // Manually set up a characterwise kill buffer containing a newline.
+        t.kill_buffer = "b\nc".to_string();
+        t.kill_buffer_linewise = false;
+
+        t.set_cursor(0); // on 'a'
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        // Should insert "b\nc" after 'a'
+        assert_eq!(t.text(), "ab\ncb\ncd");
+    }
+
+    #[test]
+    fn vim_undo_delete_word() {
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.set_cursor(0);
+
+        // dw — delete "hello "
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "world");
+
+        // u — undo
+        t.input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello world");
+        assert_eq!(t.cursor(), 0);
+    }
+
+    #[test]
+    fn vim_undo_redo_cycle() {
+        let mut t = ta_with("abc");
+        t.set_vim_enabled(true);
+        t.set_cursor(0);
+
+        // x — delete 'a'
+        t.input(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "bc");
+
+        // u — undo
+        t.input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "abc");
+
+        // Ctrl+R — redo
+        t.input(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(t.text(), "bc");
+    }
+
+    #[test]
+    fn vim_undo_multiple_pastes() {
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.set_cursor(0);
+
+        // yy — yank line
+        t.input(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        // p p p — paste 3 times
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+
+        // Should have 4 lines of "hello world"
+        assert_eq!(
+            t.text(),
+            "hello world\nhello world\nhello world\nhello world"
+        );
+
+        // u u u — undo all 3 pastes
+        t.input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello world");
+    }
+
+    #[test]
+    fn vim_undo_insert_session() {
+        let mut t = ta_with("hello");
+        t.set_vim_enabled(true);
+        t.set_cursor(5); // end of text
+
+        // Enter insert mode, type " world", exit
+        t.input(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello world");
+
+        // u — undo entire insert session
+        t.input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello");
+    }
+
+    #[test]
+    fn vim_redo_cleared_by_new_change() {
+        let mut t = ta_with("abc");
+        t.set_vim_enabled(true);
+        t.set_cursor(0);
+
+        // x — delete 'a'
+        t.input(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "bc");
+
+        // u — undo
+        t.input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "abc");
+
+        // x — new change, should clear redo stack
+        t.input(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "bc");
+
+        // Ctrl+R — redo should do nothing (redo stack was cleared)
+        t.input(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(t.text(), "bc");
     }
 }
