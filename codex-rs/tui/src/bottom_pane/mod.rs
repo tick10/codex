@@ -19,6 +19,7 @@ use crate::app_event::ConnectorsSnapshot;
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::pending_input_preview::PendingInputPreview;
 use crate::bottom_pane::pending_thread_approvals::PendingThreadApprovals;
+use codex_core::config::types::InputMode;
 use crate::bottom_pane::unified_exec_footer::UnifiedExecFooter;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
@@ -39,6 +40,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use std::time::Duration;
+use std::time::Instant;
 
 mod app_link_view;
 mod approval_overlay;
@@ -182,6 +184,10 @@ pub(crate) struct BottomPane {
     pending_thread_approvals: PendingThreadApprovals,
     context_window_percent: Option<i64>,
     context_window_used_tokens: Option<i64>,
+
+    /// Double-Esc interrupt: tracks when the first Esc was pressed.
+    /// A second Esc within `QUIT_SHORTCUT_TIMEOUT` sends Op::Interrupt.
+    esc_interrupt_expires_at: Option<Instant>,
 }
 
 pub(crate) struct BottomPaneParams {
@@ -193,6 +199,7 @@ pub(crate) struct BottomPaneParams {
     pub(crate) disable_paste_burst: bool,
     pub(crate) animations_enabled: bool,
     pub(crate) skills: Option<Vec<SkillMetadata>>,
+    pub(crate) input_mode: InputMode,
 }
 
 impl BottomPane {
@@ -206,6 +213,7 @@ impl BottomPane {
             disable_paste_burst,
             animations_enabled,
             skills,
+            input_mode,
         } = params;
         let mut composer = ChatComposer::new(
             has_input_focus,
@@ -215,6 +223,9 @@ impl BottomPane {
             disable_paste_burst,
         );
         composer.set_frame_requester(frame_requester.clone());
+        if input_mode == InputMode::Vim {
+            composer.set_vim_enabled(true);
+        }
         composer.set_skill_mentions(skills);
         Self {
             composer,
@@ -233,6 +244,7 @@ impl BottomPane {
             animations_enabled,
             context_window_percent: None,
             context_window_used_tokens: None,
+            esc_interrupt_expires_at: None,
         }
     }
 
@@ -426,9 +438,10 @@ impl BottomPane {
                 .and_then(parse_slash_name)
                 .is_some_and(|(name, _, _)| name == "agent");
 
-            // If a task is running and a status line is visible, allow Esc to
-            // send an interrupt even while the composer has focus.
-            // When a popup is active, prefer dismissing it over interrupting the task.
+            // Double-Esc interrupt: require two Esc presses to send Op::Interrupt.
+            // In vim insert mode, the first Esc switches to normal mode and arms the timer.
+            // In normal mode (or non-vim), the first Esc arms the timer, the second fires.
+            // Non-Esc keys clear the armed timer.
             if key_event.code == KeyCode::Esc
                 && matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
                 && self.is_task_running
@@ -436,10 +449,29 @@ impl BottomPane {
                 && !self.composer.popup_active()
                 && let Some(status) = &self.status
             {
-                // Send Op::Interrupt
-                status.interrupt();
-                self.request_redraw();
-                return InputResult::None;
+                if self.composer.is_vim_insert() {
+                    // Let Esc pass through to switch vim insert → normal, arm timer.
+                    self.esc_interrupt_expires_at = Instant::now()
+                        .checked_add(QUIT_SHORTCUT_TIMEOUT)
+                        .or_else(|| Some(Instant::now()));
+                } else {
+                    let now = Instant::now();
+                    let primed = self
+                        .esc_interrupt_expires_at
+                        .is_some_and(|expires_at| now <= expires_at);
+                    if primed {
+                        self.esc_interrupt_expires_at = None;
+                        status.interrupt();
+                        self.request_redraw();
+                        return InputResult::None;
+                    }
+                    self.esc_interrupt_expires_at =
+                        now.checked_add(QUIT_SHORTCUT_TIMEOUT).or_else(|| Some(now));
+                    // Don't return early — fall through to let the key reach the composer
+                    // (it's a no-op in non-vim normal mode).
+                }
+            } else if key_event.code != KeyCode::Esc {
+                self.esc_interrupt_expires_at = None;
             }
             let (input_result, needs_redraw) = self.composer.handle_key_event(key_event);
             if needs_redraw {
@@ -730,6 +762,7 @@ impl BottomPane {
         } else {
             // Hide the status indicator when a task completes, but keep other modal views.
             self.hide_status_indicator();
+            self.esc_interrupt_expires_at = None;
         }
     }
 
@@ -1227,6 +1260,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
         pane.push_approval_request(exec_request(), &features);
         assert_eq!(CancellationEvent::Handled, pane.on_ctrl_c());
@@ -1250,6 +1284,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         // Create an approval modal (active view).
@@ -1284,6 +1319,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         // Start a running task so the status indicator is active above the composer.
@@ -1351,6 +1387,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         // Begin a task: show initial status.
@@ -1378,6 +1415,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         // Activate spinner (status view replaces composer) with no live ring.
@@ -1409,6 +1447,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
@@ -1432,6 +1471,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
@@ -1461,6 +1501,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
@@ -1494,6 +1535,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
@@ -1522,6 +1564,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
@@ -1549,6 +1592,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_remote_image_urls(vec![
@@ -1578,6 +1622,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_remote_image_urls(vec!["https://example.com/one.png".to_string()]);
@@ -1611,6 +1656,7 @@ mod tests {
                 path_to_skills_md: PathBuf::from("test-skill"),
                 scope: SkillScope::User,
             }]),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
@@ -1649,6 +1695,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
@@ -1756,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn esc_interrupts_running_task_when_no_popup() {
+    fn esc_interrupts_running_task_on_second_press_when_no_popup() {
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
         let mut pane = BottomPane::new(BottomPaneParams {
@@ -1768,15 +1815,91 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.set_task_running(true);
 
+        // First Esc only arms the interrupt timer.
         pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            rx.try_recv().is_err(),
+            "first Esc should only arm interrupt while a task is running"
+        );
 
+        // Second Esc within timeout fires the interrupt.
+        pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(
             matches!(rx.try_recv(), Ok(AppEvent::CodexOp(Op::Interrupt))),
-            "expected Esc to send Op::Interrupt while a task is running"
+            "expected second Esc to send Op::Interrupt"
+        );
+    }
+
+    #[test]
+    fn esc_interrupt_arm_expires() {
+        let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let mut pane = BottomPane::new(BottomPaneParams {
+            app_event_tx: tx,
+            frame_requester: FrameRequester::test_dummy(),
+            has_input_focus: true,
+            enhanced_keys_supported: false,
+            placeholder_text: "Ask Codex to do anything".to_string(),
+            disable_paste_burst: false,
+            animations_enabled: true,
+            skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
+        });
+
+        pane.set_task_running(true);
+
+        // First Esc arms the timer.
+        pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        // Manually expire the timer.
+        pane.esc_interrupt_expires_at = Some(Instant::now() - Duration::from_millis(1));
+        // Second Esc should NOT interrupt because the timer expired.
+        pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            rx.try_recv().is_err(),
+            "expired Esc arm should not interrupt on the next Esc"
+        );
+    }
+
+    #[test]
+    fn esc_in_vim_insert_switches_mode_then_second_esc_interrupts() {
+        let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let mut pane = BottomPane::new(BottomPaneParams {
+            app_event_tx: tx,
+            frame_requester: FrameRequester::test_dummy(),
+            has_input_focus: true,
+            enhanced_keys_supported: false,
+            placeholder_text: "Ask Codex to do anything".to_string(),
+            disable_paste_burst: false,
+            animations_enabled: true,
+            skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
+        });
+
+        pane.toggle_vim_enabled();
+        pane.set_task_running(true);
+
+        // First Esc in insert mode → should switch to normal, not interrupt.
+        pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            rx.try_recv().is_err(),
+            "Esc in insert mode should not interrupt immediately"
+        );
+        assert!(
+            !pane.composer.is_vim_insert(),
+            "first Esc in vim insert mode should switch to normal mode"
+        );
+
+        // Second Esc in normal mode → should interrupt.
+        pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            matches!(rx.try_recv(), Ok(AppEvent::CodexOp(Op::Interrupt))),
+            "second Esc should interrupt after insert -> normal transition"
         );
     }
 
@@ -1793,16 +1916,20 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         pane.toggle_vim_enabled();
-        assert!(pane.is_normal_backtrack_mode());
-
-        pane.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        // Vim now starts in Insert mode, so backtrack mode is false initially.
         assert!(!pane.is_normal_backtrack_mode());
 
+        // Esc switches to Normal mode → backtrack mode is true.
         pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(pane.is_normal_backtrack_mode());
+
+        // 'i' enters Insert mode → backtrack mode is false.
+        pane.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(!pane.is_normal_backtrack_mode());
     }
 
     #[test]
@@ -1849,6 +1976,7 @@ mod tests {
             disable_paste_burst: false,
             animations_enabled: true,
             skills: Some(Vec::new()),
+            input_mode: InputMode::default(),
         });
 
         let on_ctrl_c_calls = Rc::new(Cell::new(0));

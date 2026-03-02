@@ -1744,6 +1744,7 @@ async fn make_chatwidget_manual(
         disable_paste_burst: false,
         animations_enabled: cfg.animations,
         skills: None,
+        input_mode: cfg.tui_input_mode,
     });
     bottom.set_collaboration_modes_enabled(true);
     let auth_manager =

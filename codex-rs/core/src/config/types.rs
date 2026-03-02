@@ -683,6 +683,17 @@ pub struct ModelAvailabilityNuxConfig {
     pub shown_count: HashMap<String, u32>,
 }
 
+/// Controls the editing mode for the TUI prompt input.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+    /// Standard Emacs-style keybindings (default).
+    #[default]
+    Emacs,
+    /// Vim-style modal editing with Normal and Insert modes.
+    Vim,
+}
+
 /// Collection of settings that are specific to the TUI.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -736,6 +747,13 @@ pub struct Tui {
     /// Startup tooltip availability NUX state persisted by the TUI.
     #[serde(default)]
     pub model_availability_nux: ModelAvailabilityNuxConfig,
+
+    /// Editing mode for the prompt input.
+    ///
+    /// - `emacs` (default): Standard Emacs-style keybindings.
+    /// - `vim`: Vim-style modal editing with Normal and Insert modes.
+    #[serde(default)]
+    pub input_mode: InputMode,
 }
 
 const fn default_true() -> bool {
