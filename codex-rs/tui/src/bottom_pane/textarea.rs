@@ -82,6 +82,10 @@ pub(crate) struct TextArea {
     vim_operator: Option<VimOperator>,
     vim_pending_find: Option<VimPendingFind>,
     vim_last_find: Option<VimFindCommand>,
+    vim_pending_replace: bool,
+    vim_count: Option<u32>,
+    vim_pending_text_object: Option<(VimOperator, VimTextObjectScope, u32)>,
+    vim_pending_operator_count: u32,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
 }
@@ -107,6 +111,7 @@ enum VimMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VimOperator {
     Delete,
+    Change,
     Yank,
 }
 
@@ -122,6 +127,12 @@ struct VimPendingFind {
     forward: bool,
     till: bool,
     operator: Option<VimOperator>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VimTextObjectScope {
+    Inner, // i
+    A,     // a (around)
 }
 
 impl TextArea {
@@ -140,6 +151,10 @@ impl TextArea {
             vim_operator: None,
             vim_pending_find: None,
             vim_last_find: None,
+            vim_pending_replace: false,
+            vim_count: None,
+            vim_pending_text_object: None,
+            vim_pending_operator_count: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -205,11 +220,11 @@ impl TextArea {
         self.vim_operator = None;
         self.vim_pending_find = None;
         self.vim_last_find = None;
-        self.vim_mode = if enabled {
-            VimMode::Normal
-        } else {
-            VimMode::Insert
-        };
+        self.vim_pending_replace = false;
+        self.vim_count = None;
+        self.vim_pending_text_object = None;
+        self.vim_pending_operator_count = 1;
+        self.vim_mode = VimMode::Insert;
     }
 
     pub(crate) fn is_vim_enabled(&self) -> bool {
@@ -652,6 +667,41 @@ impl TextArea {
     }
 
     fn handle_vim_normal(&mut self, event: KeyEvent) {
+        // Handle pending replace: next char replaces char under cursor.
+        if self.vim_pending_replace {
+            self.vim_pending_replace = false;
+            match event.code {
+                KeyCode::Esc => return,
+                KeyCode::Char(ch)
+                    if !event
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.replace_char(ch);
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        // Handle pending text object: waiting for the object char (w, ", ', etc.)
+        if let Some((op, scope, count)) = self.vim_pending_text_object.take() {
+            if let KeyCode::Char(obj) = event.code {
+                let no_ctrl_alt = !event
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                if no_ctrl_alt {
+                    if let Some(range) = self.text_object_range(scope, obj, count) {
+                        if matches!(op, VimOperator::Delete | VimOperator::Change) {
+                            self.save_undo_snapshot();
+                        }
+                        self.apply_vim_operator_with_range(op, range);
+                    }
+                }
+            }
+            return;
+        }
+
         if let Some(pending_find) = self.vim_pending_find.take() {
             if let KeyCode::Char(ch) = event.code {
                 let no_ctrl_alt = !event
@@ -670,7 +720,7 @@ impl TextArea {
                             till: pending_find.till,
                         });
                         if let Some(op) = pending_find.operator {
-                            if op == VimOperator::Delete {
+                            if matches!(op, VimOperator::Delete | VimOperator::Change) {
                                 self.save_undo_snapshot();
                             }
                             self.apply_vim_operator_with_target(op, target);
@@ -684,11 +734,39 @@ impl TextArea {
             return;
         }
 
-        if let Some(op) = self.vim_operator.take()
-            && self.handle_vim_operator(op, event)
-        {
-            return;
+        // Operator-pending mode: delegate everything (including digits) to the
+        // operator handler so that `d2w` works correctly.
+        if let Some(op) = self.vim_operator.take() {
+            let op_count = self.vim_pending_operator_count;
+            self.vim_pending_operator_count = 1;
+            if self.handle_vim_operator(op, event, op_count) {
+                return;
+            }
         }
+
+        // Count prefix accumulation: digits 1-9 start a count, 0 continues it.
+        if let KeyCode::Char(ch @ '1'..='9') = event.code {
+            if !event
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                let digit = (ch as u32) - ('0' as u32);
+                self.vim_count = Some(self.vim_count.unwrap_or(0) * 10 + digit);
+                return;
+            }
+        }
+        if let KeyCode::Char('0') = event.code {
+            if self.vim_count.is_some()
+                && !event
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.vim_count = Some(self.vim_count.unwrap_or(0) * 10);
+                return;
+            }
+        }
+
+        let count = self.vim_count.take().unwrap_or(1);
 
         match event {
             KeyEvent {
@@ -754,37 +832,65 @@ impl TextArea {
                 code: KeyCode::Char('h'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.move_cursor_left(),
+            } => {
+                for _ in 0..count {
+                    self.move_cursor_left();
+                }
+            }
             KeyEvent {
                 code: KeyCode::Char('l'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.move_cursor_right(),
+            } => {
+                for _ in 0..count {
+                    self.move_cursor_right();
+                }
+            }
             KeyEvent {
                 code: KeyCode::Char('j'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.move_cursor_down(),
+            } => {
+                for _ in 0..count {
+                    self.move_cursor_down();
+                }
+            }
             KeyEvent {
                 code: KeyCode::Char('k'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.move_cursor_up(),
+            } => {
+                for _ in 0..count {
+                    self.move_cursor_up();
+                }
+            }
             KeyEvent {
                 code: KeyCode::Char('w'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.set_cursor(self.beginning_of_next_word()),
+            } => {
+                for _ in 0..count {
+                    self.set_cursor(self.beginning_of_next_word());
+                }
+            }
             KeyEvent {
                 code: KeyCode::Char('b'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.set_cursor(self.beginning_of_previous_word()),
+            } => {
+                for _ in 0..count {
+                    self.set_cursor(self.beginning_of_previous_word());
+                }
+            }
             KeyEvent {
                 code: KeyCode::Char('e'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.set_cursor(self.end_of_next_word()),
+            } => {
+                for _ in 0..count {
+                    self.set_cursor(self.end_of_next_word_inclusive());
+                }
+            }
             KeyEvent {
                 code: KeyCode::Char('f'),
                 modifiers: KeyModifiers::NONE,
@@ -865,7 +971,7 @@ impl TextArea {
                 ..
             } => {
                 self.save_undo_snapshot();
-                self.delete_forward_kill(1);
+                self.delete_forward_kill(count as usize);
             }
             KeyEvent {
                 code: KeyCode::Char('D'),
@@ -905,26 +1011,95 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE,
                 ..
             } => {
+                self.vim_pending_operator_count = count;
                 self.vim_operator = Some(VimOperator::Delete);
+            }
+            KeyEvent {
+                code: KeyCode::Char('c'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.vim_pending_operator_count = count;
+                self.vim_operator = Some(VimOperator::Change);
             }
             KeyEvent {
                 code: KeyCode::Char('y'),
                 modifiers: KeyModifiers::NONE,
                 ..
             } => {
+                self.vim_pending_operator_count = count;
                 self.vim_operator = Some(VimOperator::Yank);
+            }
+            KeyEvent {
+                code: KeyCode::Char('r'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.vim_pending_replace = true;
             }
             KeyEvent {
                 code: KeyCode::Esc, ..
             } => {
                 self.vim_operator = None;
                 self.vim_pending_find = None;
+                self.vim_pending_replace = false;
+                self.vim_count = None;
+                self.vim_pending_text_object = None;
             }
             _ => {}
         }
     }
 
-    fn handle_vim_operator(&mut self, op: VimOperator, event: KeyEvent) -> bool {
+    fn handle_vim_operator(&mut self, op: VimOperator, event: KeyEvent, outer_count: u32) -> bool {
+        // Digit accumulation in operator-pending mode (e.g. d3w)
+        if let KeyCode::Char(ch @ '1'..='9') = event.code {
+            if !event
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                let digit = (ch as u32) - ('0' as u32);
+                self.vim_count = Some(self.vim_count.unwrap_or(0) * 10 + digit);
+                self.vim_operator = Some(op);
+                return true;
+            }
+        }
+        if let KeyCode::Char('0') = event.code {
+            if self.vim_count.is_some()
+                && !event
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.vim_count = Some(self.vim_count.unwrap_or(0) * 10);
+                self.vim_operator = Some(op);
+                return true;
+            }
+        }
+
+        // Combine outer count (before operator) with inner count (after operator).
+        // e.g. 2d3w = d6w
+        let inner_count = self.vim_count.take().unwrap_or(1);
+        let count = outer_count * inner_count;
+
+        // Text object triggers: i/a in operator-pending mode
+        if let KeyCode::Char('i') = event.code {
+            if !event
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.vim_pending_text_object = Some((op, VimTextObjectScope::Inner, count));
+                return true;
+            }
+        }
+        if let KeyCode::Char('a') = event.code {
+            if !event
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.vim_pending_text_object = Some((op, VimTextObjectScope::A, count));
+                return true;
+            }
+        }
+
         match event {
             KeyEvent {
                 code: KeyCode::Char('d'),
@@ -932,7 +1107,57 @@ impl TextArea {
                 ..
             } if op == VimOperator::Delete => {
                 self.save_undo_snapshot();
-                self.delete_current_line();
+                self.delete_n_lines(count);
+                true
+            }
+            KeyEvent {
+                code: KeyCode::Char('c'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if op == VimOperator::Change => {
+                // cc — clear line contents (keep newline), enter Insert
+                self.save_undo_snapshot();
+                if count > 1 {
+                    // Ncc: delete N-1 lines below, then clear current line
+                    let range = self.n_lines_range(count);
+                    self.kill_range(range.clone());
+                    self.kill_buffer_linewise = true;
+                    let bol = self.beginning_of_current_line();
+                    self.set_cursor(bol);
+                } else {
+                    let bol = self.beginning_of_current_line();
+                    let eol = self.end_of_current_line();
+                    if bol < eol {
+                        self.kill_range(bol..eol);
+                    }
+                    self.set_cursor(bol);
+                }
+                self.vim_mode = VimMode::Insert;
+                true
+            }
+            KeyEvent {
+                code: KeyCode::Char('w'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if op == VimOperator::Change => {
+                // cw — in vim, cw behaves like ce (delete to end of word, not next word start)
+                self.save_undo_snapshot();
+                // Apply count: move end_of_next_word N times
+                let original = self.cursor_pos;
+                let mut target = original;
+                for _ in 0..count {
+                    let t = self.end_of_next_word();
+                    if t <= self.cursor_pos {
+                        break;
+                    }
+                    self.cursor_pos = t;
+                    target = t;
+                }
+                self.cursor_pos = original;
+                if target > original {
+                    self.kill_range(original..target);
+                }
+                self.vim_mode = VimMode::Insert;
                 true
             }
             KeyEvent {
@@ -940,7 +1165,7 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE,
                 ..
             } if op == VimOperator::Yank => {
-                self.yank_current_line();
+                self.yank_n_lines(count);
                 true
             }
             KeyEvent {
@@ -993,10 +1218,10 @@ impl TextArea {
             }
             _ => {
                 if let Some(motion) = self.vim_motion_for_event(event) {
-                    if op == VimOperator::Delete {
+                    if matches!(op, VimOperator::Delete | VimOperator::Change) {
                         self.save_undo_snapshot();
                     }
-                    self.apply_vim_operator(op, motion);
+                    self.apply_vim_operator(op, motion, count);
                     return true;
                 }
                 false
@@ -1067,10 +1292,22 @@ impl TextArea {
         }
     }
 
-    fn apply_vim_operator(&mut self, op: VimOperator, motion: VimMotion) {
-        let Some(target) = self.target_for_motion(motion, true) else {
-            return;
-        };
+    fn apply_vim_operator(&mut self, op: VimOperator, motion: VimMotion, count: u32) {
+        let original = self.cursor_pos;
+        let original_preferred = self.preferred_col;
+        let mut target = original;
+        for _ in 0..count {
+            let Some(t) = self.target_for_motion(motion, true) else {
+                break;
+            };
+            if t == self.cursor_pos {
+                break;
+            }
+            self.cursor_pos = t;
+            target = t;
+        }
+        self.cursor_pos = original;
+        self.preferred_col = original_preferred;
         self.apply_vim_operator_with_target(op, target);
     }
 
@@ -1086,6 +1323,10 @@ impl TextArea {
         };
         match op {
             VimOperator::Delete => self.kill_range(range_start..range_end),
+            VimOperator::Change => {
+                self.kill_range(range_start..range_end);
+                self.vim_mode = VimMode::Insert;
+            }
             VimOperator::Yank => self.yank_range(range_start..range_end),
         }
     }
@@ -1305,18 +1546,6 @@ impl TextArea {
         self.kill_buffer_linewise = true;
     }
 
-    fn delete_current_line(&mut self) {
-        let range = self.current_line_range_with_newline();
-        let cursor_after = if range.start > 0 {
-            self.beginning_of_line(range.start.saturating_sub(1))
-        } else {
-            0
-        };
-        self.kill_range(range);
-        self.kill_buffer_linewise = true;
-        self.set_cursor(cursor_after.min(self.text.len()));
-    }
-
     fn save_undo_snapshot(&mut self) {
         self.undo_stack.push(UndoEntry {
             text: self.text.clone(),
@@ -1364,6 +1593,43 @@ impl TextArea {
         let eol = self.end_of_current_line();
         let end = if eol < self.text.len() { eol + 1 } else { eol };
         bol..end
+    }
+
+    /// Compute the byte range covering N logical lines starting from the current line.
+    fn n_lines_range(&self, n: u32) -> Range<usize> {
+        let bol = self.beginning_of_current_line();
+        let mut end_pos = self.end_of_current_line();
+        for _ in 1..n {
+            if end_pos >= self.text.len() {
+                break;
+            }
+            // Skip past the newline to the next line
+            end_pos = self.end_of_line(end_pos + 1);
+        }
+        let end = if end_pos < self.text.len() {
+            end_pos + 1
+        } else {
+            end_pos
+        };
+        bol..end
+    }
+
+    fn delete_n_lines(&mut self, n: u32) {
+        let range = self.n_lines_range(n);
+        let cursor_after = if range.start > 0 {
+            self.beginning_of_line(range.start.saturating_sub(1))
+        } else {
+            0
+        };
+        self.kill_range(range);
+        self.kill_buffer_linewise = true;
+        self.set_cursor(cursor_after.min(self.text.len()));
+    }
+
+    fn yank_n_lines(&mut self, n: u32) {
+        let range = self.n_lines_range(n);
+        self.yank_range(range);
+        self.kill_buffer_linewise = true;
     }
 
     fn vim_find_char(
@@ -2022,6 +2288,189 @@ impl TextArea {
         self.adjust_pos_out_of_elements(end, false)
     }
 
+    /// Inclusive version of `end_of_next_word()` — lands ON the last character
+    /// of the word rather than one past it. Used for standalone `e` motion in
+    /// normal mode (matching real vim behavior).
+    pub(crate) fn end_of_next_word_inclusive(&self) -> usize {
+        let exclusive = self.end_of_next_word();
+        if exclusive > self.cursor_pos && exclusive <= self.text.len() {
+            self.prev_grapheme_boundary(exclusive)
+                .unwrap_or(exclusive)
+        } else {
+            exclusive
+        }
+    }
+
+    fn prev_grapheme_boundary(&self, pos: usize) -> Option<usize> {
+        if pos == 0 {
+            return None;
+        }
+        let mut gc = unicode_segmentation::GraphemeCursor::new(pos, self.text.len(), false);
+        match gc.prev_boundary(&self.text, 0) {
+            Ok(Some(b)) => Some(b),
+            _ => Some(pos.saturating_sub(1)),
+        }
+    }
+
+    fn replace_char(&mut self, ch: char) {
+        if self.cursor_pos >= self.text.len() {
+            return;
+        }
+        let next = self.next_atomic_boundary(self.cursor_pos);
+        if next == self.cursor_pos {
+            return;
+        }
+        self.save_undo_snapshot();
+        let pos = self.cursor_pos;
+        let s = ch.to_string();
+        self.replace_range(pos..next, &s);
+        // Keep cursor on the replaced character, not after it.
+        self.set_cursor(pos);
+    }
+
+    fn apply_vim_operator_with_range(&mut self, op: VimOperator, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        match op {
+            VimOperator::Delete => self.kill_range(range),
+            VimOperator::Change => {
+                self.kill_range(range);
+                self.vim_mode = VimMode::Insert;
+            }
+            VimOperator::Yank => self.yank_range(range),
+        }
+    }
+
+    fn text_object_range(
+        &self,
+        scope: VimTextObjectScope,
+        obj: char,
+        _count: u32,
+    ) -> Option<Range<usize>> {
+        match obj {
+            'w' => self.word_object_range(scope),
+            '"' | '\'' | '`' => self.quote_object_range(scope, obj),
+            _ => None,
+        }
+    }
+
+    fn word_object_range(&self, scope: VimTextObjectScope) -> Option<Range<usize>> {
+        if self.text.is_empty() || self.cursor_pos >= self.text.len() {
+            return None;
+        }
+
+        let cursor_ch = self.text[self.cursor_pos..].chars().next()?;
+
+        // Determine character class at cursor
+        let is_ws = cursor_ch.is_whitespace();
+        let is_sep = !is_ws && is_word_separator(cursor_ch);
+        // is_word = !is_ws && !is_sep
+
+        let same_class = |ch: char| -> bool {
+            if is_ws {
+                ch.is_whitespace()
+            } else if is_sep {
+                is_word_separator(ch)
+            } else {
+                !ch.is_whitespace() && !is_word_separator(ch)
+            }
+        };
+
+        // Scan backward to find start of same-class run
+        let mut start = self.cursor_pos;
+        for (idx, ch) in self.text[..self.cursor_pos].char_indices().rev() {
+            if same_class(ch) {
+                start = idx;
+            } else {
+                break;
+            }
+        }
+
+        // Scan forward to find end of same-class run
+        let mut end = self.cursor_pos;
+        for (idx, ch) in self.text[self.cursor_pos..].char_indices() {
+            if same_class(ch) {
+                end = self.cursor_pos + idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        if scope == VimTextObjectScope::A {
+            // Extend to include trailing whitespace, or leading if no trailing
+            let trailing_end = {
+                let mut te = end;
+                for (idx, ch) in self.text[end..].char_indices() {
+                    if ch.is_whitespace() && ch != '\n' {
+                        te = end + idx + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                te
+            };
+            if trailing_end > end {
+                end = trailing_end;
+            } else {
+                // No trailing whitespace — extend start to include leading whitespace
+                let mut ls = start;
+                for (idx, ch) in self.text[..start].char_indices().rev() {
+                    if ch.is_whitespace() && ch != '\n' {
+                        ls = idx;
+                    } else {
+                        break;
+                    }
+                }
+                start = ls;
+            }
+        }
+
+        start = self.adjust_pos_out_of_elements(start, true);
+        end = self.adjust_pos_out_of_elements(end, false);
+
+        if start < end {
+            Some(start..end)
+        } else {
+            None
+        }
+    }
+
+    fn quote_object_range(&self, scope: VimTextObjectScope, quote: char) -> Option<Range<usize>> {
+        let bol = self.beginning_of_current_line();
+        let eol = self.end_of_current_line();
+        let line = &self.text[bol..eol];
+
+        // Collect positions of the quote char on this line
+        let positions: Vec<usize> = line
+            .char_indices()
+            .filter_map(|(idx, ch)| if ch == quote { Some(bol + idx) } else { None })
+            .collect();
+
+        // Pair them up and find the pair containing the cursor
+        let mut i = 0;
+        while i + 1 < positions.len() {
+            let open = positions[i];
+            let close = positions[i + 1];
+            if self.cursor_pos >= open && self.cursor_pos <= close {
+                return match scope {
+                    VimTextObjectScope::Inner => {
+                        let inner_start = open + quote.len_utf8();
+                        if inner_start < close {
+                            Some(inner_start..close)
+                        } else {
+                            Some(inner_start..inner_start) // empty quotes
+                        }
+                    }
+                    VimTextObjectScope::A => Some(open..close + quote.len_utf8()),
+                };
+            }
+            i += 2;
+        }
+
+        None
+    }
+
     pub(crate) fn beginning_of_next_word(&self) -> usize {
         let Some(first_non_ws) = self.text[self.cursor_pos..].find(|c: char| !c.is_whitespace())
         else {
@@ -2381,7 +2830,7 @@ mod tests {
         let mut t = TextArea::new();
         t.set_vim_enabled(true);
 
-        t.input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        // Vim now starts in Insert mode, so typing inserts directly.
         t.input(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
@@ -2394,6 +2843,7 @@ mod tests {
         let mut t = ta_with("hello world");
         t.set_cursor(0);
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
@@ -2407,6 +2857,7 @@ mod tests {
         let mut t = ta_with("abc def ghi def");
         t.set_cursor(0);
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         t.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -2423,6 +2874,7 @@ mod tests {
     fn vim_shift_f_and_till_motion() {
         let mut t = ta_with("abc def ghi def");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(14);
 
         t.input(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
@@ -2439,6 +2891,7 @@ mod tests {
         let mut t = ta_with("abc def ghi");
         t.set_cursor(0);
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
@@ -2448,6 +2901,7 @@ mod tests {
         let mut t = ta_with("abc def ghi");
         t.set_cursor(0);
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -2459,6 +2913,7 @@ mod tests {
         let mut t = ta_with("abc def ghi def");
         t.set_cursor(0);
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         t.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
@@ -2474,6 +2929,7 @@ mod tests {
     fn vim_dd_cursor_moves_to_previous_line() {
         let mut t = ta_with("line1\nline2\nline3");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(8);
 
         t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -3366,6 +3822,7 @@ mod tests {
         // not jump past the newline.
         let mut t = ta_with("hello world\nsecond");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(6); // on 'w'
 
         // d$ — delete from 'w' to end of line
@@ -3385,6 +3842,7 @@ mod tests {
     fn vim_dd_then_paste_inserts_line_below() {
         let mut t = ta_with("first\nsecond\nthird");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(6); // on second line
 
         // dd — delete "second\n"
@@ -3405,6 +3863,7 @@ mod tests {
     fn vim_yy_then_paste_inserts_line_below() {
         let mut t = ta_with("alpha\nbeta");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(0);
 
         // yy — yank "alpha\n"
@@ -3421,6 +3880,7 @@ mod tests {
     fn vim_dd_paste_on_last_line() {
         let mut t = ta_with("first\nsecond");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(0);
 
         // dd — delete "first\n"
@@ -3439,6 +3899,7 @@ mod tests {
         // Characterwise paste with embedded newline inserts inline.
         let mut t = ta_with("ab\ncd");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Manually set up a characterwise kill buffer containing a newline.
         t.kill_buffer = "b\nc".to_string();
@@ -3454,6 +3915,7 @@ mod tests {
     fn vim_undo_delete_word() {
         let mut t = ta_with("hello world");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(0);
 
         // dw — delete "hello "
@@ -3471,6 +3933,7 @@ mod tests {
     fn vim_undo_redo_cycle() {
         let mut t = ta_with("abc");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(0);
 
         // x — delete 'a'
@@ -3490,6 +3953,7 @@ mod tests {
     fn vim_undo_multiple_pastes() {
         let mut t = ta_with("hello world");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(0);
 
         // yy — yank line
@@ -3518,6 +3982,7 @@ mod tests {
     fn vim_undo_insert_session() {
         let mut t = ta_with("hello");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(5); // end of text
 
         // Enter insert mode, type " world", exit
@@ -3540,6 +4005,7 @@ mod tests {
     fn vim_redo_cleared_by_new_change() {
         let mut t = ta_with("abc");
         t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         t.set_cursor(0);
 
         // x — delete 'a'
@@ -3557,5 +4023,254 @@ mod tests {
         // Ctrl+R — redo should do nothing (redo stack was cleared)
         t.input(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert_eq!(t.text(), "bc");
+    }
+
+    #[test]
+    fn vim_change_word() {
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        // cw — delete "hello" (to end of word, like ce), enter insert mode
+        t.input(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(t.text(), " world");
+        assert!(t.is_vim_insert());
+
+        // Type replacement text
+        t.input(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(t.text(), "hi world");
+    }
+
+    #[test]
+    fn vim_change_line() {
+        let mut t = ta_with("hello world\nsecond");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(3);
+
+        // cc — clear entire first line contents, enter insert
+        t.input(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "\nsecond");
+        assert!(t.is_vim_insert());
+        assert_eq!(t.cursor(), 0);
+    }
+
+    #[test]
+    fn vim_replace_char() {
+        let mut t = ta_with("hello");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        // r + x — replace 'h' with 'x', stay in normal mode
+        t.input(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "xello");
+        assert!(!t.is_vim_insert());
+        assert_eq!(t.cursor(), 0);
+    }
+
+    #[test]
+    fn vim_e_motion_inclusive() {
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        // e — should land ON the 'o' (last char of "hello"), not past it
+        t.input(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert_eq!(t.cursor(), 4); // 'o' in "hello"
+    }
+
+    #[test]
+    fn vim_starts_in_insert_mode() {
+        let mut t = TextArea::new();
+        t.set_vim_enabled(true);
+
+        // Should start in insert mode
+        assert!(t.is_vim_insert());
+
+        // Typing should insert text directly
+        t.input(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "a");
+    }
+
+    #[test]
+    fn vim_change_with_find() {
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        // cf + w — change from cursor through 'w' (inclusive)
+        t.input(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "orld");
+        assert!(t.is_vim_insert());
+    }
+
+    // ===== Count prefix tests =====
+
+    #[test]
+    fn vim_count_motion() {
+        // 3w should move 3 words forward
+        let mut t = ta_with("one two three four five");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        t.input(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        // After 3w from "one", cursor should be at "four"
+        assert_eq!(t.cursor(), 14);
+    }
+
+    #[test]
+    fn vim_count_delete() {
+        // d2w should delete 2 words
+        let mut t = ta_with("one two three four");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "three four");
+    }
+
+    #[test]
+    fn vim_count_dd() {
+        // 2dd should delete 2 lines
+        let mut t = ta_with("line1\nline2\nline3\nline4");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        t.input(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "line3\nline4");
+    }
+
+    #[test]
+    fn vim_count_x() {
+        // 3x should delete 3 chars
+        let mut t = ta_with("abcdef");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(0);
+
+        t.input(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "def");
+    }
+
+    // ===== Text object tests =====
+
+    #[test]
+    fn vim_diw() {
+        // diw with cursor mid-word should delete the whole word
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(7); // on 'o' in "world"
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello ");
+    }
+
+    #[test]
+    fn vim_daw() {
+        // daw should delete word + trailing whitespace
+        let mut t = ta_with("hello world foo");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(6); // on 'w' in "world"
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello foo");
+    }
+
+    #[test]
+    fn vim_ciw() {
+        // ciw should change word and enter insert mode
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(7); // on 'o' in "world"
+
+        t.input(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello ");
+        assert!(t.is_vim_insert());
+    }
+
+    #[test]
+    fn vim_di_double_quote() {
+        // di" should delete between double quotes
+        let mut t = ta_with(r#"say "hello" now"#);
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(6); // on 'h' inside quotes
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('"'), KeyModifiers::NONE));
+        assert_eq!(t.text(), r#"say "" now"#);
+    }
+
+    #[test]
+    fn vim_da_double_quote() {
+        // da" should delete including quotes
+        let mut t = ta_with(r#"say "hello" now"#);
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(6); // on 'h' inside quotes
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('"'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "say  now");
+    }
+
+    #[test]
+    fn vim_ci_single_quote() {
+        // ci' should change between single quotes and enter insert mode
+        let mut t = ta_with("say 'hello' now");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(6); // on 'h' inside quotes
+
+        t.input(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('\''), KeyModifiers::NONE));
+        assert_eq!(t.text(), "say '' now");
+        assert!(t.is_vim_insert());
+    }
+
+    #[test]
+    fn vim_text_object_no_match() {
+        // di" when there are no quotes should be a no-op
+        let mut t = ta_with("hello world");
+        t.set_vim_enabled(true);
+        t.input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        t.set_cursor(3);
+
+        t.input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        t.input(KeyEvent::new(KeyCode::Char('"'), KeyModifiers::NONE));
+        assert_eq!(t.text(), "hello world");
     }
 }

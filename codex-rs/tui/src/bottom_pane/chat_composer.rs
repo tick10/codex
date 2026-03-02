@@ -5045,12 +5045,12 @@ mod tests {
         composer.set_vim_enabled(true);
 
         assert!(composer.textarea.is_vim_enabled());
+        // Vim starts in Insert mode per project spec
         assert_eq!(
             composer.vim_mode_indicator_span(),
-            Some("Vim: Normal".magenta())
+            Some("Vim: Insert".green())
         );
 
-        composer.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
         composer.set_text_content("h".to_string(), Vec::new(), Vec::new());
         let (result, _) = composer.handle_submission(false);
 
