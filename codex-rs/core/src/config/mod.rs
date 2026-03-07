@@ -2274,11 +2274,7 @@ impl Config {
                 .unwrap_or_default(),
             tui_status_line: cfg.tui.as_ref().and_then(|t| t.status_line.clone()),
             tui_theme: cfg.tui.as_ref().and_then(|t| t.theme.clone()),
-            tui_input_mode: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.input_mode)
-                .unwrap_or_default(),
+            tui_input_mode: cfg.tui.as_ref().map(|t| t.input_mode).unwrap_or_default(),
             otel: {
                 let t: OtelConfigToml = cfg.otel.unwrap_or_default();
                 let log_user_prompt = t.log_user_prompt.unwrap_or(false);

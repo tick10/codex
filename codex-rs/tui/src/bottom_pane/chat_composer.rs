@@ -131,7 +131,7 @@
 //! The composer supports Emacs-style input (default) and Vim-style modal input. Vim mode uses the
 //! textarea's normal/insert states; paste-burst detection is disabled while in Vim normal mode so
 //! rapid command keystrokes are not buffered as paste.
-use crate::bottom_pane::footer::mode_indicator_line;
+use crate::bottom_pane::footer::mode_indicator_line as collaboration_mode_indicator_line;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
 use crate::key_hint::has_ctrl_or_alt;

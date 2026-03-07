@@ -209,10 +209,6 @@ impl TextArea {
         self.cursor_pos = self.clamp_pos_to_nearest_boundary(self.cursor_pos);
         self.wrap_cache.replace(None);
         self.preferred_col = None;
-        self.kill_buffer.clear();
-        self.kill_buffer_linewise = false;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
     }
 
     pub(crate) fn set_vim_enabled(&mut self, enabled: bool) {
@@ -2294,8 +2290,7 @@ impl TextArea {
     pub(crate) fn end_of_next_word_inclusive(&self) -> usize {
         let exclusive = self.end_of_next_word();
         if exclusive > self.cursor_pos && exclusive <= self.text.len() {
-            self.prev_grapheme_boundary(exclusive)
-                .unwrap_or(exclusive)
+            self.prev_grapheme_boundary(exclusive).unwrap_or(exclusive)
         } else {
             exclusive
         }
@@ -2429,11 +2424,7 @@ impl TextArea {
         start = self.adjust_pos_out_of_elements(start, true);
         end = self.adjust_pos_out_of_elements(end, false);
 
-        if start < end {
-            Some(start..end)
-        } else {
-            None
-        }
+        if start < end { Some(start..end) } else { None }
     }
 
     fn quote_object_range(&self, scope: VimTextObjectScope, quote: char) -> Option<Range<usize>> {
