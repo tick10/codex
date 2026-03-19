@@ -1,0 +1,6 @@
+---
+source: tui/src/bottom_pane/footer.rs
+assertion_line: 1290
+expression: terminal.backend()
+---
+"  enter to queue message                                     100% context left  "

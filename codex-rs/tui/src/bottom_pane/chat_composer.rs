@@ -31,9 +31,8 @@
 //!
 //! # Submission and Prompt Expansion
 //!
-//! `Enter` submits immediately. `Tab` requests queuing while a task is running; if no task is
-//! running, `Tab` submits just like Enter so input is never dropped.
-//! `Tab` does not submit when entering a `!` shell command.
+//! `Enter` always submits immediately by default. When a task is already running, the queue key
+//! configured by `tui.queue_key` requests queuing instead.
 //!
 //! On submit/queue paths, the composer:
 //!
@@ -199,6 +198,7 @@ use crate::render::RectExt;
 use crate::render::renderable::Renderable;
 use crate::slash_command::SlashCommand;
 use crate::style::user_message_style;
+use codex_core::config::QueueKey;
 use codex_protocol::custom_prompts::CustomPrompt;
 use codex_protocol::custom_prompts::PROMPTS_CMD_PREFIX;
 use codex_protocol::models::local_image_label_text;
@@ -363,6 +363,7 @@ pub(crate) struct ChatComposer {
     history: ChatComposerHistory,
     quit_shortcut_expires_at: Option<Instant>,
     quit_shortcut_key: KeyBinding,
+    queue_message_key: QueueKey,
     esc_backtrack_hint: bool,
     use_shift_enter_hint: bool,
     dismissed_file_popup_token: Option<String>,
@@ -494,6 +495,7 @@ impl ChatComposer {
             history: ChatComposerHistory::new(),
             quit_shortcut_expires_at: None,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
+            queue_message_key: QueueKey::default(),
             esc_backtrack_hint: false,
             use_shift_enter_hint,
             dismissed_file_popup_token: None,
@@ -1323,6 +1325,10 @@ impl ChatComposer {
         self.quit_shortcut_expires_at = None;
         self.footer_mode = reset_mode_after_activity(self.footer_mode);
         self.set_has_focus(has_focus);
+    }
+
+    pub(crate) fn set_queue_message_key(&mut self, key: QueueKey) {
+        self.queue_message_key = key;
     }
 
     /// Whether the quit shortcut hint should currently be shown.
@@ -2853,12 +2859,16 @@ impl ChatComposer {
                 modifiers: KeyModifiers::NONE,
                 kind: KeyEventKind::Press,
                 ..
-            } if !self.is_bang_shell_command() => self.handle_submission(self.is_task_running),
+            } if self.queue_message_key == QueueKey::Tab => {
+                self.handle_submission(self.is_task_running)
+            }
             KeyEvent {
                 code: KeyCode::Enter,
                 modifiers: KeyModifiers::NONE,
                 ..
-            } => self.handle_submission(/*should_queue*/ false),
+            } => self.handle_submission(
+                self.queue_message_key == QueueKey::Enter && self.is_task_running,
+            ),
             input => self.handle_input_basic(input),
         }
     }
@@ -2991,10 +3001,6 @@ impl ChatComposer {
         }
 
         None
-    }
-
-    fn is_bang_shell_command(&self) -> bool {
-        self.textarea.text().trim_start().starts_with('!')
     }
 
     /// Applies any due `PasteBurst` flush at time `now`.
@@ -3257,6 +3263,7 @@ impl ChatComposer {
             esc_backtrack_hint: self.esc_backtrack_hint,
             use_shift_enter_hint: self.use_shift_enter_hint,
             is_task_running: self.is_task_running,
+            queue_message_key: self.queue_message_key,
             quit_shortcut_key: self.quit_shortcut_key,
             collaboration_modes_enabled: self.collaboration_modes_enabled,
             is_wsl,
@@ -4364,6 +4371,7 @@ impl ChatComposer {
                                 show_cycle_hint,
                                 show_shortcuts_hint,
                                 show_queue_hint,
+                                footer_props.queue_message_key,
                             ))
                         }
                         FooterMode::EscHint
@@ -7216,7 +7224,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_submits_when_no_task_running() {
+    fn tab_submits_when_no_task_running_by_default() {
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
         use crossterm::event::KeyModifiers;
@@ -7239,6 +7247,36 @@ mod tests {
         assert!(matches!(
             result,
             InputResult::Submitted { ref text, .. } if text == "hi"
+        ));
+        assert!(composer.textarea.is_empty());
+    }
+
+    #[test]
+    fn enter_queues_when_task_running_if_configured() {
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let sender = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(
+            true,
+            sender,
+            false,
+            "Ask Codex to do anything".to_string(),
+            false,
+        );
+        composer.set_task_running(true);
+        composer.set_queue_message_key(QueueKey::Enter);
+
+        type_chars_humanlike(&mut composer, &['h', 'i']);
+
+        let (result, _needs_redraw) =
+            composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(matches!(
+            result,
+            InputResult::Queued { ref text, .. } if text == "hi"
         ));
         assert!(composer.textarea.is_empty());
     }
@@ -9133,9 +9171,10 @@ mod tests {
         composer.textarea.set_cursor(composer.textarea.text().len());
         composer.attach_image(PathBuf::from("/tmp/unused.png"));
         composer.set_task_running(true);
+        composer.set_queue_message_key(QueueKey::Enter);
 
         let (result, _needs_redraw) =
-            composer.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert!(matches!(
             result,

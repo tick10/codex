@@ -701,6 +701,23 @@ impl fmt::Display for NotificationMethod {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueKey {
+    #[default]
+    Tab,
+    Enter,
+}
+
+impl fmt::Display for QueueKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueueKey::Tab => write!(f, "tab"),
+            QueueKey::Enter => write!(f, "enter"),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ModelAvailabilityNuxConfig {
@@ -743,6 +760,13 @@ pub struct Tui {
     /// Defaults to `true`.
     #[serde(default = "default_true")]
     pub show_tooltips: bool,
+
+    /// Which key queues a follow-up message while a task is already running.
+    ///
+    /// - `tab` (default): Preserve the current behavior where Tab queues while a task is running.
+    /// - `enter`: Use Enter to queue instead, leaving Tab reserved for completion/navigation.
+    #[serde(default)]
+    pub queue_key: QueueKey,
 
     /// Controls whether the TUI uses the terminal's alternate screen buffer.
     ///

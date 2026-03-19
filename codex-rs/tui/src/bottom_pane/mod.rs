@@ -27,6 +27,7 @@ use crate::render::renderable::Renderable;
 use crate::render::renderable::RenderableItem;
 use crate::tui::FrameRequester;
 use bottom_pane_view::BottomPaneView;
+use codex_core::config::QueueKey;
 use codex_core::config::types::InputMode;
 use codex_core::features::Features;
 use codex_core::plugins::PluginCapabilitySummary;
@@ -355,6 +356,11 @@ impl BottomPane {
         let enabled = self.composer.toggle_vim_enabled();
         self.request_redraw();
         enabled
+    }
+
+    pub(crate) fn set_queue_message_key(&mut self, key: QueueKey) {
+        self.composer.set_queue_message_key(key);
+        self.request_redraw();
     }
 
     pub fn status_widget(&self) -> Option<&StatusIndicatorWidget> {

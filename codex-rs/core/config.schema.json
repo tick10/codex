@@ -1242,6 +1242,13 @@
       },
       "type": "object"
     },
+    "QueueKey": {
+      "enum": [
+        "tab",
+        "enter"
+      ],
+      "type": "string"
+    },
     "RawMcpServerConfig": {
       "additionalProperties": false,
       "properties": {
@@ -1656,6 +1663,15 @@
           ],
           "default": true,
           "description": "Enable desktop notifications from the TUI when the terminal is unfocused. Defaults to `true`."
+        },
+        "queue_key": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/QueueKey"
+            }
+          ],
+          "default": "tab",
+          "description": "Which key queues a follow-up message while a task is already running.\n\n- `tab` (default): Preserve the current behavior where Tab queues while a task is running. - `enter`: Use Enter to queue instead, leaving Tab reserved for completion/navigation."
         },
         "show_tooltips": {
           "default": true,
