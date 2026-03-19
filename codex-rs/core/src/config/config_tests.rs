@@ -11,6 +11,7 @@ use crate::config::types::MemoriesToml;
 use crate::config::types::ModelAvailabilityNuxConfig;
 use crate::config::types::NotificationMethod;
 use crate::config::types::Notifications;
+use crate::config::types::QueueKey;
 use crate::config::types::ToolSuggestDiscoverableType;
 use crate::config_loader::RequirementSource;
 use crate::features::Feature;
@@ -235,6 +236,7 @@ fn config_toml_deserializes_model_availability_nux() {
             notification_method: NotificationMethod::default(),
             animations: true,
             show_tooltips: true,
+            queue_key: QueueKey::Tab,
             alternate_screen: AltScreenMode::default(),
             status_line: None,
             theme: None,
@@ -919,12 +921,26 @@ fn tui_config_missing_notifications_field_defaults_to_enabled() {
             notification_method: NotificationMethod::Auto,
             animations: true,
             show_tooltips: true,
+            queue_key: QueueKey::Tab,
             alternate_screen: AltScreenMode::Auto,
             status_line: None,
             theme: None,
             model_availability_nux: ModelAvailabilityNuxConfig::default(),
         }
     );
+}
+
+#[test]
+fn tui_queue_key_deserializes_from_toml() {
+    let cfg = r#"
+[tui]
+queue_key = "enter"
+"#;
+
+    let parsed = toml::from_str::<ConfigToml>(cfg).expect("TUI queue_key config should succeed");
+    let tui = parsed.tui.expect("config should include tui section");
+
+    assert_eq!(tui.queue_key, QueueKey::Enter);
 }
 
 #[test]
@@ -4342,6 +4358,7 @@ fn test_precedence_fixture_with_o3_profile() -> std::io::Result<()> {
             tui_notification_method: Default::default(),
             animations: true,
             show_tooltips: true,
+            tui_queue_key: QueueKey::Tab,
             model_availability_nux: ModelAvailabilityNuxConfig::default(),
             analytics_enabled: Some(true),
             feedback_enabled: true,
@@ -4483,6 +4500,7 @@ fn test_precedence_fixture_with_gpt3_profile() -> std::io::Result<()> {
         tui_notification_method: Default::default(),
         animations: true,
         show_tooltips: true,
+        tui_queue_key: QueueKey::Tab,
         model_availability_nux: ModelAvailabilityNuxConfig::default(),
         analytics_enabled: Some(true),
         feedback_enabled: true,
@@ -4622,6 +4640,7 @@ fn test_precedence_fixture_with_zdr_profile() -> std::io::Result<()> {
         tui_notification_method: Default::default(),
         animations: true,
         show_tooltips: true,
+        tui_queue_key: QueueKey::Tab,
         model_availability_nux: ModelAvailabilityNuxConfig::default(),
         analytics_enabled: Some(false),
         feedback_enabled: true,
@@ -4747,6 +4766,7 @@ fn test_precedence_fixture_with_gpt5_profile() -> std::io::Result<()> {
         tui_notification_method: Default::default(),
         animations: true,
         show_tooltips: true,
+        tui_queue_key: QueueKey::Tab,
         model_availability_nux: ModelAvailabilityNuxConfig::default(),
         analytics_enabled: Some(true),
         feedback_enabled: true,

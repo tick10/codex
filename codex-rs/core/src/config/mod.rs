@@ -130,6 +130,7 @@ pub(crate) use permissions::resolve_permission_profile;
 pub use service::ConfigService;
 pub use service::ConfigServiceError;
 pub use types::ApprovalsReviewer;
+pub use types::QueueKey;
 
 pub use codex_git::GhostSnapshotConfig;
 
@@ -339,6 +340,9 @@ pub struct Config {
 
     /// Show startup tooltips in the TUI welcome screen.
     pub show_tooltips: bool,
+
+    /// Which key queues a follow-up message while a task is already running.
+    pub tui_queue_key: QueueKey,
 
     /// Persisted startup availability NUX state for model tooltips.
     pub model_availability_nux: ModelAvailabilityNuxConfig,
@@ -2803,6 +2807,7 @@ impl Config {
                 .unwrap_or_default(),
             animations: cfg.tui.as_ref().map(|t| t.animations).unwrap_or(true),
             show_tooltips: cfg.tui.as_ref().map(|t| t.show_tooltips).unwrap_or(true),
+            tui_queue_key: cfg.tui.as_ref().map(|t| t.queue_key).unwrap_or_default(),
             model_availability_nux: cfg
                 .tui
                 .as_ref()

@@ -27,6 +27,7 @@ use crate::render::renderable::Renderable;
 use crate::render::renderable::RenderableItem;
 use crate::tui::FrameRequester;
 use bottom_pane_view::BottomPaneView;
+use codex_core::config::QueueKey;
 use codex_core::features::Features;
 use codex_core::plugins::PluginCapabilitySummary;
 use codex_core::skills::model::SkillMetadata;
@@ -331,6 +332,11 @@ impl BottomPane {
     /// binding that `ChatWidget` actually listens for.
     pub(crate) fn set_queued_message_edit_binding(&mut self, binding: KeyBinding) {
         self.pending_input_preview.set_edit_binding(binding);
+        self.request_redraw();
+    }
+
+    pub(crate) fn set_queue_message_key(&mut self, key: QueueKey) {
+        self.composer.set_queue_message_key(key);
         self.request_redraw();
     }
 
